@@ -1,0 +1,53 @@
+name: cells
+# Monthly: builds the places near chargers (food, coffee, shops, hotels,
+# toilets) from Geofabrik's OpenStreetMap extracts into per-area files and
+# publishes them on the `feeds` branch, one commit, replaced each run so the
+# repository doesn't grow. The ChargeAhead backend reads them from there.
+on:
+  schedule:
+    - cron: "41 2 3 * *"
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: cells
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq osmium-tool
+          python3 -m pip install -q -r requirements.txt
+      - run: python3 -m unittest -v
+      - name: Build
+        run: |
+          mkdir -p out/osm
+          # The last published index: a run that finds far fewer places
+          # than it counted publishes nothing.
+          curl -fsS -o out/osm/index.json \
+            "https://raw.githubusercontent.com/${{ github.repository }}/feeds/osm/index.json" \
+            || rm -f out/osm/index.json
+          python3 build_cells.py --out out/osm --download --work-dir "$RUNNER_TEMP/osm"
+      - name: Publish to the feeds branch
+        run: |
+          cd out
+          cat > README.md <<'MD'
+          Places near EV chargers (food, coffee, shops, hotels, toilets) by
+          0.2° area, built monthly by `build_cells.py` on main from Geofabrik's
+          OpenStreetMap extracts.
+
+          Data © OpenStreetMap contributors, available under the Open Database
+          License (ODbL 1.0): https://www.openstreetmap.org/copyright
+          MD
+          git init -q -b feeds
+          git add -A
+          git -c user.name="chargeahead-places" -c user.email="actions@users.noreply.github.com" \
+            commit -qm "Places $(date -u +%Y-%m-%d)"
+          git push -qf "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" feeds

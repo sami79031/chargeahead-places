@@ -1,0 +1,104 @@
+# What's near a charger: places from OpenStreetMap for ChargeAhead
+
+`build_cells.py` turns OpenStreetMap country files into small JSON files, one per
+0.2° by 0.2° cell, listing the places a driver may want while charging: food,
+coffee, shops, hotels and toilets. The backend reads the cells around a charger
+and keeps the places within walking distance. Nothing here calls a paid API.
+
+## What it keeps
+
+Nodes and ways (relations are left out) with one of these tags:
+
+| kind      | tag                                                                        |
+|-----------|----------------------------------------------------------------------------|
+| `food`    | `amenity` = restaurant, fast_food, pub, bar, food_court, biergarten        |
+| `coffee`  | `amenity` = cafe                                                           |
+| `shop`    | `shop` = supermarket, convenience, mall, bakery                            |
+| `hotel`   | `tourism` = hotel, motel, guest_house, hostel                              |
+| `toilets` | `amenity` = toilets                                                        |
+
+A way's position is the middle of its nodes' bounding box. A place in two country
+files (they overlap at the borders) counts once.
+
+## The contract (the backend reads this: change both together)
+
+- **Cell key:** `f"{math.floor(lat / 0.2)}_{math.floor(lon / 0.2)}"`, the same
+  double division as the backend's `areaCellKey` (ChargeAhead's `backend/lib/src/core/area_cell_key.dart`),
+  so a point on an edge, or a division such as 23.4 / 0.2 = 116.99999999999999,
+  lands in the same cell on both sides.
+- **One file per cell that has a place,** `OUT_DIR/<key>.json`:
+
+  ```json
+  {"key":"213_116","places":[["coffee",42.71,23.33,null,{}],["food",42.70001,23.32001,"Хаджидраганов",{"en":"Hadjidraganov"}]]}
+  ```
+
+  Each place is `[kind, lat, lon, name or null, {lang: name}]`: lat and lon rounded
+  to 5 decimals; the map holds only `name:<lang>` for the app's languages (en, bg,
+  de, es, fr, ro, tr), leaving out one that is the same as `name` (`{}` when none).
+- **Stable bytes:** places are sorted (kind, lat, lon, name, names) and the JSON is
+  written with sorted keys, no spaces and UTF-8 as is. A cell file carries no
+  date, so the same data gives the same file, and a cell that didn't change is the
+  same file next month.
+- **`OUT_DIR/index.json`:** `{"builtAt": "<UTC ISO time>", "cells": [sorted keys], "places": <total>}`.
+  A cell not listed has no places: the backend asks for no file there. `places`
+  counts every place in the cells; the backend ignores it, the next run reads it
+  (below).
+- **All or nothing:** the job writes into a new folder beside `OUT_DIR` and puts it
+  in `OUT_DIR`'s place only once every country was read and every file written. A
+  failed run (a download, a broken file, a full disk) leaves the last cells as they
+  were.
+- **Too few places publish nothing:** a file cut short, or a tag renamed upstream,
+  reads fine but finds too little. A run that finds no place, or fewer than 80% of
+  the `places` in the last published `index.json`, stops with an error and leaves
+  the last cells as they were. After a deliberate drop (a country taken out),
+  `--force` publishes it anyway; it never publishes an empty run. An `index.json`
+  with no `places` count (none yet) sets no floor.
+
+## Running it
+
+```bash
+python3 -m venv .venv && .venv/bin/pip install -r requirements.txt   # outside the repo is best
+
+# Files already downloaded:
+.venv/bin/python build_cells.py --out /path/to/cells bulgaria-latest.osm.pbf romania-latest.osm.pbf
+
+# Or download from Geofabrik (europe/<name>-latest.osm.pbf; Turkey is under europe):
+.venv/bin/python build_cells.py --out /path/to/cells --download                  # bulgaria,romania,turkey,greece
+.venv/bin/python build_cells.py --out /path/to/cells --download bulgaria --work-dir /tmp/osm
+```
+
+The default countries are `COUNTRIES` in `build_cells.py`. Downloads (and shrunk
+copies) go in a temporary folder, removed afterwards, unless `--work-dir` names one.
+
+If the `osmium` command (osmium-tool) is on the PATH, each file is first shrunk to
+our tags with `osmium tags-filter`, which is faster and needs far less memory;
+without it the whole file is read, which gives the same cells. Install it where
+the job runs (in the GitHub Action: `sudo apt-get install -y osmium-tool`): read
+directly, Bulgaria took about 630 MB of RAM, and Turkey needs roughly 1–2 GB.
+
+Tests (stdlib `unittest`, a tiny `.osm` file written by the test, no download):
+
+```bash
+/path/to/.venv/bin/python -m unittest
+```
+
+Never commit the output to `main`: the Action publishes it on the `feeds` branch.
+
+## Licence
+
+The data is © OpenStreetMap contributors, under the Open Database Licence (ODbL).
+The cells are a derived database, so they are published openly under the ODbL and
+credited "© OpenStreetMap contributors" wherever the places are shown.
+
+## Where it runs
+
+`.github/workflows/cells.yml` runs the job on the 3rd of each month (and by hand,
+Actions › cells › Run workflow) for the countries in `COUNTRIES`, with
+osmium-tool installed. It fetches the last published `index.json` first, so a run
+that finds too few places publishes nothing. The cells go on the `feeds` branch
+under `osm/`, one commit replaced each run so the repository doesn't grow:
+
+`https://raw.githubusercontent.com/sami79031/chargeahead-places/feeds/osm/<key>.json`
+
+The ChargeAhead backend reads them from there (`AMENITY_CELLS_URL`). To add a
+country, add its Geofabrik name to `COUNTRIES` and run the workflow.
