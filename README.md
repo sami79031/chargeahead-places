@@ -35,7 +35,13 @@ files (they overlap at the borders) counts once.
   Each place is `[kind, lat, lon, name or null, {lang: name}]`: lat and lon rounded
   to 5 decimals; the map holds only `name:<lang>` for the app's languages (en, bg,
   de, es, fr, ro, tr), leaving out one that is the same as `name` (`{}` when none).
-- **Stable bytes:** places are sorted (kind, lat, lon, name, names) and the JSON is
+  A food place whose `cuisine` tag has a value we know carries one word more,
+  last: `["food",42.1,23.1,"McDonald's",{},"burger"]`. The words are `CUISINES`'
+  values (pizza, burger, kebab, italian, grill, sandwich, asian, sushi, fish,
+  chicken, local); the first of the tag's values that maps is taken, and any
+  other cuisine is left out. The app has a translation for each word, so a new
+  word needs the app first.
+- **Stable bytes:** places are sorted (kind, lat, lon, name, names, cuisine) and the JSON is
   written with sorted keys, no spaces and UTF-8 as is. A cell file carries no
   date, so the same data gives the same file, and a cell that didn't change is the
   same file next month.

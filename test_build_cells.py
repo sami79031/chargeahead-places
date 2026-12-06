@@ -103,6 +103,36 @@ class KindsTest(unittest.TestCase):
         self.assertIsNone(build_cells.kind_of({}))
 
 
+class CuisineTest(unittest.TestCase):
+    def test_the_first_cuisine_we_know_under_one_word(self):
+        cuisine = build_cells.cuisine_of
+        self.assertEqual(cuisine({"cuisine": "burger"}), "burger")
+        self.assertEqual(cuisine({"cuisine": "italian_pizza"}), "pizza")
+        self.assertEqual(cuisine({"cuisine": "Pizza; italian"}), "pizza")
+        self.assertEqual(cuisine({"cuisine": "international;kebab"}), "kebab")
+        self.assertEqual(cuisine({"cuisine": "doner"}), "kebab")
+        self.assertEqual(cuisine({"cuisine": "pasta"}), "italian")
+        self.assertEqual(cuisine({"cuisine": "barbecue"}), "grill")
+        self.assertEqual(cuisine({"cuisine": "steak_house"}), "grill")
+        self.assertEqual(cuisine({"cuisine": "seafood"}), "fish")
+        self.assertEqual(cuisine({"cuisine": "chinese"}), "asian")
+        self.assertEqual(cuisine({"cuisine": "sushi"}), "sushi")
+        self.assertEqual(cuisine({"cuisine": "chicken"}), "chicken")
+        self.assertEqual(cuisine({"cuisine": "sandwich"}), "sandwich")
+        self.assertEqual(cuisine({"cuisine": "regional"}), "local")
+        self.assertEqual(cuisine({"cuisine": "bulgarian"}), "local")
+        self.assertEqual(cuisine({"cuisine": "turkish"}), "local")
+
+    def test_one_we_do_not_know_or_none_is_no_cuisine(self):
+        self.assertIsNone(build_cells.cuisine_of({"cuisine": "international"}))
+        self.assertIsNone(build_cells.cuisine_of({"cuisine": ""}))
+        self.assertIsNone(build_cells.cuisine_of({}))
+
+    def test_every_cuisine_is_a_word_the_backend_takes(self):
+        for word in set(build_cells.CUISINES.values()):
+            self.assertRegex(word, r"^[a-z_]{1,24}$")
+
+
 class CellKeyTest(unittest.TestCase):
     def test_positive(self):
         self.assertEqual(build_cells.cell_key(42.70001, 23.32001), "213_116")
@@ -139,6 +169,28 @@ class ReadTest(Files):
     def test_no_name_is_null_and_no_translations_are_empty(self):
         [coffee] = [p for p in self.places(COUNTRY) if p[0] == "coffee"]
         self.assertEqual(coffee, ["coffee", 42.71, 23.33, None, {}])
+
+    def test_a_food_place_with_a_cuisine_we_know_carries_it_last(self):
+        country = """<?xml version='1.0' encoding='UTF-8'?>
+<osm version="0.6" generator="test">
+  <node id="1" version="1" lat="42.1" lon="23.1">
+    <tag k="amenity" v="fast_food"/><tag k="name" v="McDonald's"/>
+    <tag k="cuisine" v="burger"/>
+  </node>
+  <node id="2" version="1" lat="42.2" lon="23.1">
+    <tag k="amenity" v="restaurant"/><tag k="cuisine" v="international"/>
+  </node>
+  <node id="3" version="1" lat="42.3" lon="23.1">
+    <tag k="amenity" v="cafe"/><tag k="cuisine" v="pizza"/>
+  </node>
+</osm>
+"""
+        self.assertEqual(sorted(self.places(country), key=lambda p: p[1]), [
+            ["food", 42.1, 23.1, "McDonald's", {}, "burger"],
+            ["food", 42.2, 23.1, None, {}],
+            # Only food says what kind of food.
+            ["coffee", 42.3, 23.1, None, {}],
+        ])
 
     def test_positions_are_rounded_to_five_decimals(self):
         cells = build_cells.build([self.file("bg.osm", COUNTRY.replace(

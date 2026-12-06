@@ -42,6 +42,24 @@ KINDS = {
     "tourism": {"hotel": "hotel", "motel": "hotel", "guest_house": "hotel", "hostel": "hotel"},
 }
 
+# OSM `cuisine` value -> the word a food place carries. The app has a
+# translation for each word; any other cuisine is left out.
+CUISINES = {
+    "pizza": "pizza", "italian_pizza": "pizza",
+    "burger": "burger",
+    "kebab": "kebab", "doner": "kebab", "döner": "kebab", "shawarma": "kebab", "gyros": "kebab",
+    "italian": "italian", "pasta": "italian",
+    "barbecue": "grill", "bbq": "grill", "grill": "grill", "steak_house": "grill",
+    "sandwich": "sandwich",
+    "chinese": "asian", "asian": "asian", "japanese": "asian", "thai": "asian",
+    "vietnamese": "asian", "korean": "asian",
+    "sushi": "sushi",
+    "fish": "fish", "seafood": "fish", "fish_and_chips": "fish",
+    "chicken": "chicken", "fried_chicken": "chicken",
+    "regional": "local", "local": "local", "balkan": "local", "bulgarian": "local",
+    "romanian": "local", "turkish": "local", "greek": "local", "serbian": "local",
+}
+
 # The app's languages: only these `name:<lang>` tags are kept.
 LANGUAGES = ("en", "bg", "de", "es", "fr", "ro", "tr")
 
@@ -64,6 +82,15 @@ def kind_of(tags):
         kind = values.get(tags.get(key, ""))
         if kind:
             return kind
+    return None
+
+
+def cuisine_of(tags):
+    """The first of the place's cuisines we have a word for, or None."""
+    for value in tags.get("cuisine", "").replace(",", ";").split(";"):
+        word = CUISINES.get(value.strip().lower())
+        if word:
+            return word
     return None
 
 
@@ -97,7 +124,8 @@ def position(o):
 def read(source):
     """Yields ((type, id), place) for each node and way of our kinds in `source`.
 
-    A place is [kind, lat, lon, name or None, {lang: name}]. Relations are left out.
+    A place is [kind, lat, lon, name or None, {lang: name}], and for a food place
+    whose cuisine we know, that word last. Relations are left out.
     """
     reader = (osmium.FileProcessor(source, osmium.osm.NODE | osmium.osm.WAY)
               .with_locations()
@@ -113,12 +141,16 @@ def read(source):
         name = tags.get("name") or None
         place = [kind, round(where[0], DECIMALS), round(where[1], DECIMALS), name,
                  names_of(tags, name)]
+        cuisine = cuisine_of(tags) if kind == "food" else None
+        if cuisine:
+            place.append(cuisine)
         yield ("n" if o.is_node() else "w", o.id), place
 
 
 def sort_key(place):
-    kind, lat, lon, name, names = place
-    return kind, lat, lon, name or "", json.dumps(names, ensure_ascii=False, sort_keys=True)
+    kind, lat, lon, name, names = place[:5]
+    return (kind, lat, lon, name or "", json.dumps(names, ensure_ascii=False, sort_keys=True),
+            place[5] if len(place) > 5 else "")
 
 
 def build(sources):
