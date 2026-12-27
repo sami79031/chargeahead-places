@@ -5,18 +5,25 @@ name: cells
 # publishes them on the `feeds` branch, one commit, replaced each run so the
 # repository doesn't grow. The ChargeAhead backend reads them from there.
 #
-# Each country is built on its own runner, then all are merged. Only a run on
-# main publishes; on another branch the merged cells are only an artifact.
+# Each country is built on its own runner (countries.yml), then all are merged.
+# A country that failed is built again on a new runner, in up to two more
+# rounds: Geofabrik now and then refuses a runner's connection. Only a run of
+# every country on main publishes; otherwise the merged cells are only an
+# artifact.
 on:
   schedule:
     - cron: "41 2 3 * *"
   workflow_dispatch:
+    inputs:
+      countries:
+        description: Only these, comma-separated, to try the job (never published)
+        default: ""
 
 permissions:
   contents: read
 
 concurrency:
-  group: cells
+  group: cells-${{ github.ref }}
 
 jobs:
   test:
@@ -32,43 +39,89 @@ jobs:
       - run: python3 -m pip install -q -r requirements.txt
       - run: python3 -m unittest -v
       - id: list
-        run: echo "countries=$(python3 build_cells.py --list-countries)" >> "$GITHUB_OUTPUT"
+        env:
+          ONLY: ${{ inputs.countries }}
+        run: |
+          if [ -n "$ONLY" ]; then
+            countries=$(jq -cn --arg only "$ONLY" '$only | split(",") | map(select(. != ""))')
+          else
+            countries=$(python3 build_cells.py --list-countries)
+          fi
+          echo "countries=$countries" >> "$GITHUB_OUTPUT"
 
-  country:
+  first:
     needs: test
-    runs-on: ubuntu-latest
-    # The biggest file (France, 5 GB) comes at about 1 MB/s.
-    timeout-minutes: 240
-    strategy:
-      fail-fast: false
-      # Geofabrik is a free service: a few downloads at a time.
-      max-parallel: 4
-      matrix:
-        country: ${{ fromJSON(needs.test.outputs.countries) }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - name: Install
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq osmium-tool
-          python3 -m pip install -q -r requirements.txt
-      - name: Build
-        run: |
-          python3 build_cells.py --part "${{ matrix.country }}.places.gz" \
-            --download "${{ matrix.country }}" --work-dir "$RUNNER_TEMP/osm"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: part-${{ matrix.country }}
-          path: ${{ matrix.country }}.places.gz
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 7
+    uses: ./.github/workflows/countries.yml
+    with:
+      countries: ${{ needs.test.outputs.countries }}
 
+  # The countries with no part yet.
+  left-after-first:
+    needs: [test, first]
+    if: ${{ !cancelled() && needs.test.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      actions: read
+    outputs:
+      countries: ${{ steps.list.outputs.countries }}
+    steps:
+      - id: list
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WANTED: ${{ needs.test.outputs.countries }}
+        run: |
+          built=$(gh api --paginate \
+            "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" \
+            --jq '.artifacts[].name' | jq -Rcn '[inputs | ltrimstr("part-")]')
+          countries=$(jq -cn --argjson wanted "$WANTED" --argjson built "$built" '$wanted - $built')
+          echo "still to build: $countries"
+          echo "countries=$countries" >> "$GITHUB_OUTPUT"
+          # Leaves a site that is down a little time.
+          if [ "$countries" != "[]" ]; then sleep 300; fi
+
+  second:
+    needs: left-after-first
+    if: ${{ !cancelled() && needs.left-after-first.result == 'success' && needs.left-after-first.outputs.countries != '[]' }}
+    uses: ./.github/workflows/countries.yml
+    with:
+      countries: ${{ needs.left-after-first.outputs.countries }}
+
+  left-after-second:
+    needs: [test, second]
+    if: ${{ !cancelled() && needs.second.result != 'skipped' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      actions: read
+    outputs:
+      countries: ${{ steps.list.outputs.countries }}
+    steps:
+      - id: list
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WANTED: ${{ needs.test.outputs.countries }}
+        run: |
+          built=$(gh api --paginate \
+            "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" \
+            --jq '.artifacts[].name' | jq -Rcn '[inputs | ltrimstr("part-")]')
+          countries=$(jq -cn --argjson wanted "$WANTED" --argjson built "$built" '$wanted - $built')
+          echo "still to build: $countries"
+          echo "countries=$countries" >> "$GITHUB_OUTPUT"
+          # Leaves a site that is down a little time.
+          if [ "$countries" != "[]" ]; then sleep 300; fi
+
+  third:
+    needs: left-after-second
+    if: ${{ !cancelled() && needs.left-after-second.result == 'success' && needs.left-after-second.outputs.countries != '[]' }}
+    uses: ./.github/workflows/countries.yml
+    with:
+      countries: ${{ needs.left-after-second.outputs.countries }}
+
+  # Says which countries are missing, and publishes nothing, when some still are.
   merge:
-    needs: country
+    needs: [test, first, second, third]
+    if: ${{ !cancelled() && needs.test.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
@@ -85,6 +138,9 @@ jobs:
           path: parts
           merge-multiple: true
       - name: Merge
+        env:
+          COUNTRIES: ${{ join(fromJSON(needs.test.outputs.countries), ',') }}
+          ONLY: ${{ inputs.countries }}
         run: |
           mkdir -p out/osm
           # The last published index: a run that finds far fewer places
@@ -92,7 +148,9 @@ jobs:
           curl -fsS -o out/osm/index.json \
             "https://raw.githubusercontent.com/${{ github.repository }}/feeds/osm/index.json" \
             || rm -f out/osm/index.json
-          python3 build_cells.py --out out/osm --merge parts/*.places.gz
+          # A few countries on trial are always fewer: nothing to compare with.
+          if [ -n "$ONLY" ]; then rm -f out/osm/index.json; fi
+          python3 build_cells.py --out out/osm --merge --countries "$COUNTRIES" parts/*.places.gz
           tar -czf cells.tar.gz -C out osm
       - uses: actions/upload-artifact@v4
         with:
@@ -102,7 +160,7 @@ jobs:
           compression-level: 0
           retention-days: 14
       - name: Publish to the feeds branch
-        if: github.ref == 'refs/heads/main'
+        if: github.ref == 'refs/heads/main' && !inputs.countries
         run: |
           cd out
           cat > README.md <<'MD'

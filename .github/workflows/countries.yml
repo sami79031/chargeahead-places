@@ -1,0 +1,52 @@
+name: countries
+
+# One round of cells.yml: each country's places, each on its own runner. One
+# that fails doesn't fail the round: it has no `part-<country>` artifact, so
+# cells.yml builds it again, and its merge fails if one is still missing.
+on:
+  workflow_call:
+    inputs:
+      countries:
+        description: Geofabrik names, as a JSON list
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  country:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    # The biggest file (France, 5 GB) comes at about 1 MB/s.
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      # Geofabrik is a free service: a few downloads at a time.
+      max-parallel: 4
+      matrix:
+        country: ${{ fromJSON(inputs.countries) }}
+    env:
+      COUNTRY: ${{ matrix.country }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq osmium-tool
+          python3 -m pip install -q -r requirements.txt
+      - name: Build
+        run: |
+          python3 build_cells.py --part "$COUNTRY.places.gz" \
+            --download "$COUNTRY" --work-dir "$RUNNER_TEMP/osm"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: part-${{ matrix.country }}
+          path: ${{ matrix.country }}.places.gz
+          if-no-files-found: error
+          overwrite: true
+          compression-level: 0
+          retention-days: 7

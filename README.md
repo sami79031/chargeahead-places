@@ -114,8 +114,12 @@ credited "© OpenStreetMap contributors" wherever the places are shown.
 `.github/workflows/cells.yml` runs the job on the 3rd of each month (and by hand,
 Actions › cells › Run workflow) for the countries in `COUNTRIES`, with
 osmium-tool installed: each country on its own runner, four at a time (Geofabrik is
-a free service), then one job merges them. Only a run on `main` publishes; on
-another branch the merged cells are the run's `cells` artifact. It fetches the last published `index.json` first, so a run
+a free service), then one job merges them. A country that failed is built again on
+a new runner, five minutes after the others are done, in up to two more rounds; if
+one is still missing, the merge names it and publishes nothing. Only a run of every
+country on `main` publishes; otherwise the merged cells are the run's `cells`
+artifact. To try the job on a few countries, give them as the workflow's `countries`
+(`monaco,malta`). It fetches the last published `index.json` first, so a run
 that finds too few places publishes nothing. The cells go on the `feeds` branch
 under `osm/`, one commit replaced each run so the repository doesn't grow:
 
