@@ -47,8 +47,9 @@ files (they overlap at the borders) counts once.
   same file next month.
 - **`OUT_DIR/index.json`:** `{"builtAt": "<UTC ISO time>", "cells": [sorted keys], "places": <total>}`.
   A cell not listed has no places: the backend asks for no file there. `places`
-  counts every place in the cells; the backend ignores it, the next run reads it
-  (below).
+  counts every place in the cells, and a merged run adds `countries`
+  (`{"france": <places in its file>, …}`); the backend ignores both, the next run
+  reads them (below).
 - **All or nothing:** the job writes into a new folder beside `OUT_DIR` and puts it
   in `OUT_DIR`'s place only once every country was read and every file written. A
   failed run (a download, a broken file, a full disk) leaves the last cells as they
@@ -58,7 +59,9 @@ files (they overlap at the borders) counts once.
   the `places` in the last published `index.json`, stops with an error and leaves
   the last cells as they were. After a deliberate drop (a country taken out),
   `--force` publishes it anyway; it never publishes an empty run. An `index.json`
-  with no `places` count (none yet) sets no floor.
+  with no `places` count (none yet) sets no floor. A merged run also holds each
+  country to 80% of its own last count, so a small one can't go missing behind the
+  big ones, and publishes nothing when one is missing or empty (even with `--force`).
 
 ## Running it
 
@@ -69,9 +72,19 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt   # outside t
 .venv/bin/python build_cells.py --out /path/to/cells bulgaria-latest.osm.pbf romania-latest.osm.pbf
 
 # Or download from Geofabrik (europe/<name>-latest.osm.pbf; Turkey is under europe):
-.venv/bin/python build_cells.py --out /path/to/cells --download                  # bulgaria,romania,turkey,greece
+.venv/bin/python build_cells.py --out /path/to/cells --download                  # every country: many hours
 .venv/bin/python build_cells.py --out /path/to/cells --download bulgaria --work-dir /tmp/osm
 ```
+
+In parts, as the Action runs it: one file per country, then all merged.
+
+```bash
+.venv/bin/python build_cells.py --part belgium.places.gz --download belgium
+.venv/bin/python build_cells.py --part france.places.gz --download france
+.venv/bin/python build_cells.py --out /path/to/cells --merge --countries belgium,france *.places.gz
+```
+
+Without `--countries` a merge wants every one of `COUNTRIES`.
 
 The default countries are `COUNTRIES` in `build_cells.py`. Downloads (and shrunk
 copies) go in a temporary folder, removed afterwards, unless `--work-dir` names one.
@@ -100,7 +113,13 @@ credited "© OpenStreetMap contributors" wherever the places are shown.
 
 `.github/workflows/cells.yml` runs the job on the 3rd of each month (and by hand,
 Actions › cells › Run workflow) for the countries in `COUNTRIES`, with
-osmium-tool installed. It fetches the last published `index.json` first, so a run
+osmium-tool installed: each country on its own runner, four at a time (Geofabrik is
+a free service), then one job merges them. A country that failed is built again on
+a new runner, five minutes after the others are done, in up to four more rounds; if
+one is still missing, the merge names it and publishes nothing. Only a run of every
+country on `main` publishes; otherwise the merged cells are the run's `cells`
+artifact. To try the job on a few countries, give them as the workflow's `countries`
+(`monaco,malta`). It fetches the last published `index.json` first, so a run
 that finds too few places publishes nothing. The cells go on the `feeds` branch
 under `osm/`, one commit replaced each run so the repository doesn't grow:
 

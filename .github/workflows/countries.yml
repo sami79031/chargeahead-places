@@ -1,0 +1,81 @@
+name: countries
+
+# One round of cells.yml: the places of each country that has no
+# `part-<country>` artifact in this run yet, each on its own runner. One that
+# fails doesn't fail the round: the next one builds it again, and the merge
+# fails if one is still missing.
+on:
+  workflow_call:
+    inputs:
+      countries:
+        description: Geofabrik names, as a JSON list
+        type: string
+        required: true
+      again:
+        description: A round after the first, which waits a little before it
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  left:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      countries: ${{ steps.list.outputs.countries }}
+    steps:
+      - id: list
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WANTED: ${{ inputs.countries }}
+          AGAIN: ${{ inputs.again }}
+        run: |
+          built=$(gh api --paginate \
+            "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" \
+            --jq '.artifacts[].name' | jq -Rcn '[inputs | ltrimstr("part-")]')
+          countries=$(jq -cn --argjson wanted "$WANTED" --argjson built "$built" '$wanted - $built')
+          echo "to build: $countries"
+          echo "countries=$countries" >> "$GITHUB_OUTPUT"
+          # Leaves a site that is down a little time.
+          if [ "$AGAIN" = true ] && [ "$countries" != "[]" ]; then sleep 300; fi
+
+  country:
+    needs: left
+    if: ${{ needs.left.outputs.countries != '[]' }}
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    # The biggest file (France, 5 GB) comes at about 1 MB/s.
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      # Geofabrik is a free service: a few downloads at a time.
+      max-parallel: 4
+      matrix:
+        country: ${{ fromJSON(needs.left.outputs.countries) }}
+    env:
+      COUNTRY: ${{ matrix.country }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq osmium-tool
+          python3 -m pip install -q -r requirements.txt
+      - name: Build
+        run: |
+          python3 build_cells.py --part "$COUNTRY.places.gz" \
+            --download "$COUNTRY" --work-dir "$RUNNER_TEMP/osm"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: part-${{ matrix.country }}
+          path: ${{ matrix.country }}.places.gz
+          if-no-files-found: error
+          overwrite: true
+          compression-level: 0
+          retention-days: 7
