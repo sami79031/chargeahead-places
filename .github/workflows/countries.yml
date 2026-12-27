@@ -1,8 +1,9 @@
 name: countries
 
-# One round of cells.yml: each country's places, each on its own runner. One
-# that fails doesn't fail the round: it has no `part-<country>` artifact, so
-# cells.yml builds it again, and its merge fails if one is still missing.
+# One round of cells.yml: the places of each country that has no
+# `part-<country>` artifact in this run yet, each on its own runner. One that
+# fails doesn't fail the round: the next one builds it again, and the merge
+# fails if one is still missing.
 on:
   workflow_call:
     inputs:
@@ -10,12 +11,40 @@ on:
         description: Geofabrik names, as a JSON list
         type: string
         required: true
+      again:
+        description: A round after the first, which waits a little before it
+        type: boolean
+        default: false
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
+  left:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      countries: ${{ steps.list.outputs.countries }}
+    steps:
+      - id: list
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WANTED: ${{ inputs.countries }}
+          AGAIN: ${{ inputs.again }}
+        run: |
+          built=$(gh api --paginate \
+            "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" \
+            --jq '.artifacts[].name' | jq -Rcn '[inputs | ltrimstr("part-")]')
+          countries=$(jq -cn --argjson wanted "$WANTED" --argjson built "$built" '$wanted - $built')
+          echo "to build: $countries"
+          echo "countries=$countries" >> "$GITHUB_OUTPUT"
+          # Leaves a site that is down a little time.
+          if [ "$AGAIN" = true ] && [ "$countries" != "[]" ]; then sleep 300; fi
+
   country:
+    needs: left
+    if: ${{ needs.left.outputs.countries != '[]' }}
     runs-on: ubuntu-latest
     continue-on-error: true
     # The biggest file (France, 5 GB) comes at about 1 MB/s.
@@ -25,7 +54,7 @@ jobs:
       # Geofabrik is a free service: a few downloads at a time.
       max-parallel: 4
       matrix:
-        country: ${{ fromJSON(inputs.countries) }}
+        country: ${{ fromJSON(needs.left.outputs.countries) }}
     env:
       COUNTRY: ${{ matrix.country }}
     steps:

@@ -6,8 +6,9 @@ name: cells
 # repository doesn't grow. The ChargeAhead backend reads them from there.
 #
 # Each country is built on its own runner (countries.yml), then all are merged.
-# A country that failed is built again on a new runner, in up to two more
-# rounds: Geofabrik now and then refuses a runner's connection. Only a run of
+# A country that failed is built again on a new runner, in up to four more
+# rounds: about one runner in five can't connect to Geofabrik at all, whatever
+# it tries (6 of the first 29, 2026-12-27). Only a run of
 # every country on main publishes; otherwise the merged cells are only an
 # artifact.
 on:
@@ -21,6 +22,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: cells-${{ github.ref }}
@@ -49,78 +51,48 @@ jobs:
           fi
           echo "countries=$countries" >> "$GITHUB_OUTPUT"
 
+  # Each round builds only the countries with no part yet: none left, nothing.
   first:
     needs: test
     uses: ./.github/workflows/countries.yml
     with:
       countries: ${{ needs.test.outputs.countries }}
 
-  # The countries with no part yet.
-  left-after-first:
+  second:
     needs: [test, first]
     if: ${{ !cancelled() && needs.test.result == 'success' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    permissions:
-      actions: read
-    outputs:
-      countries: ${{ steps.list.outputs.countries }}
-    steps:
-      - id: list
-        env:
-          GH_TOKEN: ${{ github.token }}
-          WANTED: ${{ needs.test.outputs.countries }}
-        run: |
-          built=$(gh api --paginate \
-            "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" \
-            --jq '.artifacts[].name' | jq -Rcn '[inputs | ltrimstr("part-")]')
-          countries=$(jq -cn --argjson wanted "$WANTED" --argjson built "$built" '$wanted - $built')
-          echo "still to build: $countries"
-          echo "countries=$countries" >> "$GITHUB_OUTPUT"
-          # Leaves a site that is down a little time.
-          if [ "$countries" != "[]" ]; then sleep 300; fi
-
-  second:
-    needs: left-after-first
-    if: ${{ !cancelled() && needs.left-after-first.result == 'success' && needs.left-after-first.outputs.countries != '[]' }}
     uses: ./.github/workflows/countries.yml
     with:
-      countries: ${{ needs.left-after-first.outputs.countries }}
-
-  left-after-second:
-    needs: [test, second]
-    if: ${{ !cancelled() && needs.second.result != 'skipped' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    permissions:
-      actions: read
-    outputs:
-      countries: ${{ steps.list.outputs.countries }}
-    steps:
-      - id: list
-        env:
-          GH_TOKEN: ${{ github.token }}
-          WANTED: ${{ needs.test.outputs.countries }}
-        run: |
-          built=$(gh api --paginate \
-            "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" \
-            --jq '.artifacts[].name' | jq -Rcn '[inputs | ltrimstr("part-")]')
-          countries=$(jq -cn --argjson wanted "$WANTED" --argjson built "$built" '$wanted - $built')
-          echo "still to build: $countries"
-          echo "countries=$countries" >> "$GITHUB_OUTPUT"
-          # Leaves a site that is down a little time.
-          if [ "$countries" != "[]" ]; then sleep 300; fi
+      countries: ${{ needs.test.outputs.countries }}
+      again: true
 
   third:
-    needs: left-after-second
-    if: ${{ !cancelled() && needs.left-after-second.result == 'success' && needs.left-after-second.outputs.countries != '[]' }}
+    needs: [test, second]
+    if: ${{ !cancelled() && needs.test.result == 'success' }}
     uses: ./.github/workflows/countries.yml
     with:
-      countries: ${{ needs.left-after-second.outputs.countries }}
+      countries: ${{ needs.test.outputs.countries }}
+      again: true
+
+  fourth:
+    needs: [test, third]
+    if: ${{ !cancelled() && needs.test.result == 'success' }}
+    uses: ./.github/workflows/countries.yml
+    with:
+      countries: ${{ needs.test.outputs.countries }}
+      again: true
+
+  fifth:
+    needs: [test, fourth]
+    if: ${{ !cancelled() && needs.test.result == 'success' }}
+    uses: ./.github/workflows/countries.yml
+    with:
+      countries: ${{ needs.test.outputs.countries }}
+      again: true
 
   # Says which countries are missing, and publishes nothing, when some still are.
   merge:
-    needs: [test, first, second, third]
+    needs: [test, fifth]
     if: ${{ !cancelled() && needs.test.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 60

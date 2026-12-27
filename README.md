@@ -115,7 +115,7 @@ credited "© OpenStreetMap contributors" wherever the places are shown.
 Actions › cells › Run workflow) for the countries in `COUNTRIES`, with
 osmium-tool installed: each country on its own runner, four at a time (Geofabrik is
 a free service), then one job merges them. A country that failed is built again on
-a new runner, five minutes after the others are done, in up to two more rounds; if
+a new runner, five minutes after the others are done, in up to four more rounds; if
 one is still missing, the merge names it and publishes nothing. Only a run of every
 country on `main` publishes; otherwise the merged cells are the run's `cells`
 artifact. To try the job on a few countries, give them as the workflow's `countries`
