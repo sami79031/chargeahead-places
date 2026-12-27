@@ -357,12 +357,18 @@ class ShrinkTest(Files):
             self.assertEqual(os.path.dirname(path), str(self.dir))
             self.assertTrue(os.path.basename(path).startswith("europe"))
 
-    def test_downloads_are_geofabriks_europe_files(self):
+    def test_downloads_are_geofabriks_files(self):
         self.assertEqual(build_cells.download_url("turkey"),
                          "https://download.geofabrik.de/europe/turkey-latest.osm.pbf")
+        self.assertEqual(build_cells.download_url("us-west"),
+                         "https://download.geofabrik.de/north-america/us-west-latest.osm.pbf")
+        # The country, not the state.
+        self.assertEqual(build_cells.download_url("georgia"),
+                         "https://download.geofabrik.de/europe/georgia-latest.osm.pbf")
         # Each once, and those published before Europe was added still there.
         self.assertEqual(len(set(build_cells.COUNTRIES)), len(build_cells.COUNTRIES))
-        self.assertLessEqual({"bulgaria", "romania", "turkey", "greece", "france", "belgium"},
+        self.assertLessEqual({"bulgaria", "romania", "turkey", "greece", "france", "belgium",
+                              "us-midwest", "us-northeast", "us-pacific", "us-south", "us-west"},
                              set(build_cells.COUNTRIES))
 
 

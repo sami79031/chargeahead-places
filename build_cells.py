@@ -34,7 +34,12 @@ import urllib.request
 
 import osmium
 
-# The countries published, by Geofabrik's names under europe/: all it has there.
+# The United States by Geofabrik's regions: one file of it all is 12 GB. The
+# Pacific is Alaska and Hawaii; Puerto Rico is in none of them.
+US = ("us-midwest", "us-northeast", "us-pacific", "us-south", "us-west")
+
+# The countries published, by Geofabrik's names: all it has under europe/ (its
+# "georgia" is the country; the state is in us-south), and the US.
 COUNTRIES = (
     "albania", "andorra", "austria", "azores", "belarus", "belgium", "bosnia-herzegovina",
     "bulgaria", "croatia", "cyprus", "czech-republic", "denmark", "estonia", "faroe-islands",
@@ -43,6 +48,7 @@ COUNTRIES = (
     "latvia", "liechtenstein", "lithuania", "luxembourg", "macedonia", "malta", "moldova",
     "monaco", "montenegro", "netherlands", "norway", "poland", "portugal", "romania", "serbia",
     "slovakia", "slovenia", "spain", "sweden", "switzerland", "turkey", "ukraine",
+    *US,
 )
 
 # OSM key -> value -> kind. Nothing else is kept.
@@ -80,7 +86,7 @@ LANGUAGES = ("en", "bg", "de", "es", "fr", "ro", "tr")
 
 CELL = 0.2
 DECIMALS = 5
-GEOFABRIK = "https://download.geofabrik.de/europe/{}-latest.osm.pbf"
+GEOFABRIK = "https://download.geofabrik.de/{}/{}-latest.osm.pbf"
 
 # A run may publish no fewer places than this share of the last published count:
 # a file cut short or a tag renamed upstream reads fine but finds too little.
@@ -340,7 +346,7 @@ def shrink(source, work_dir):
 
 
 def download_url(country):
-    return GEOFABRIK.format(country)
+    return GEOFABRIK.format("north-america" if country in US else "europe", country)
 
 
 def download(country, work_dir):
