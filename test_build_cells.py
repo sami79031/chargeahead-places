@@ -360,7 +360,10 @@ class ShrinkTest(Files):
     def test_downloads_are_geofabriks_europe_files(self):
         self.assertEqual(build_cells.download_url("turkey"),
                          "https://download.geofabrik.de/europe/turkey-latest.osm.pbf")
-        self.assertEqual(build_cells.COUNTRIES, ("bulgaria", "romania", "turkey", "greece"))
+        # Each once, and those published before Europe was added still there.
+        self.assertEqual(len(set(build_cells.COUNTRIES)), len(build_cells.COUNTRIES))
+        self.assertLessEqual({"bulgaria", "romania", "turkey", "greece", "france", "belgium"},
+                             set(build_cells.COUNTRIES))
 
 
 class UsageTest(unittest.TestCase):
@@ -379,6 +382,82 @@ class UsageTest(unittest.TestCase):
     def test_both_files_and_download(self):
         self.assertIn("not both", self.usage_error(["--out", "x", "--download", "bulgaria",
                                                     "bg.osm.pbf"]))
+
+
+
+class PartsTest(Files):
+    def part(self, country, text):
+        path = str(self.dir / f"{country}.places.gz.osm")  # .osm: an input file
+        build_cells.write_part(path, country, build_cells.read(self.file(f"{country}.osm", text)))
+        return path
+
+    def index(self, countries, places=1):
+        out = self.dir / "cells"
+        out.mkdir(exist_ok=True)
+        (out / "index.json").write_text(json.dumps({"places": places, "countries": countries}))
+        return out
+
+    def test_merged_parts_are_the_cells_of_one_run(self):
+        whole = build_cells.build([self.file("a.osm", COUNTRY), self.file("b.osm", NEIGHBOUR)])
+        cells, countries = build_cells.merge([self.part("a", COUNTRY), self.part("b", NEIGHBOUR)])
+        self.assertEqual(cells, whole)
+        # Each file's own count: the café in both counts for each.
+        self.assertEqual(countries, {"a": 4, "b": 2})
+
+    def test_two_parts_of_one_country_are_refused(self):
+        part = self.part("a", COUNTRY)
+        with self.assertRaises(ValueError):
+            build_cells.merge([part, part])
+
+    def test_a_country_missing_or_empty_publishes_nothing_even_forced(self):
+        for countries in ({"a": 4}, {"a": 4, "b": 0}):
+            with self.assertRaisesRegex(build_cells.TooFewPlaces, "no places for b"):
+                build_cells.check_countries(countries, ["a", "b"], self.dir / "cells", True)
+
+    def test_a_small_country_that_drops_is_caught_unless_forced(self):
+        out = self.index({"big": 1000, "small": 10})
+        now = {"big": 1000, "small": 7}
+        with self.assertRaisesRegex(build_cells.TooFewPlaces, r"small \(7 of 10\)"):
+            build_cells.check_countries(now, ["big", "small"], out, False)
+        build_cells.check_countries(now, ["big", "small"], out, True)
+        build_cells.check_countries({"big": 1000, "small": 8}, ["big", "small"], out, False)
+
+    def test_a_country_new_since_the_last_index_has_no_floor(self):
+        build_cells.check_countries({"a": 1, "new": 1}, ["a", "new"], self.index({"a": 1}), False)
+
+    def test_part_and_merge_from_the_command_line(self):
+        parts = []
+        for name, text in (("a-latest", COUNTRY), ("b-latest", NEIGHBOUR)):
+            parts.append(str(self.dir / f"{name}.gz.osm"))
+            build_cells.main(["--part", parts[-1], self.file(f"{name}.osm", text)])
+        out = self.dir / "cells"
+        with self.assertRaises(build_cells.TooFewPlaces):
+            build_cells.main(["--out", str(out), "--merge", "--countries", "a,b,c", *parts])
+        self.assertFalse(out.exists())
+        build_cells.main(["--out", str(out), "--merge", "--countries", "a,b", *parts])
+        index = json.loads((out / "index.json").read_text())
+        self.assertEqual(index["countries"], {"a": 4, "b": 2})
+        self.assertEqual(index["places"], 5)
+
+
+class DownloadTest(Files):
+    def answer(self, body, length):
+        answer = io.BytesIO(body)
+        answer.headers = {"Content-Length": str(length)}
+        return answer
+
+    def test_a_download_cut_short_is_tried_again(self):
+        answers = [self.answer(b"ab", 4), self.answer(b"abcd", 4)]
+        with mock.patch("urllib.request.urlopen", side_effect=answers), \
+                mock.patch("time.sleep"):
+            path = build_cells.download("x", str(self.dir))
+        self.assertEqual(pathlib.Path(path).read_bytes(), b"abcd")
+
+    def test_one_that_keeps_failing_fails(self):
+        with mock.patch("urllib.request.urlopen", side_effect=OSError("down")) as asked, \
+                mock.patch("time.sleep"), self.assertRaises(OSError):
+            build_cells.download("x", str(self.dir))
+        self.assertEqual(asked.call_count, build_cells.DOWNLOAD_TRIES)
 
 
 if __name__ == "__main__":

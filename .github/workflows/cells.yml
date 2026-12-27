@@ -1,20 +1,50 @@
 name: cells
+
 # Monthly: builds the places near chargers (food, coffee, shops, hotels,
 # toilets) from Geofabrik's OpenStreetMap extracts into per-area files and
 # publishes them on the `feeds` branch, one commit, replaced each run so the
 # repository doesn't grow. The ChargeAhead backend reads them from there.
+#
+# Each country is built on its own runner, then all are merged. Only a run on
+# main publishes; on another branch the merged cells are only an artifact.
 on:
   schedule:
     - cron: "41 2 3 * *"
   workflow_dispatch:
+
 permissions:
-  contents: write
+  contents: read
+
 concurrency:
   group: cells
+
 jobs:
-  build:
+  test:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 10
+    outputs:
+      countries: ${{ steps.list.outputs.countries }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python3 -m pip install -q -r requirements.txt
+      - run: python3 -m unittest -v
+      - id: list
+        run: echo "countries=$(python3 build_cells.py --list-countries)" >> "$GITHUB_OUTPUT"
+
+  country:
+    needs: test
+    runs-on: ubuntu-latest
+    # The biggest file (France, 5 GB) comes at about 1 MB/s.
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      # Geofabrik is a free service: a few downloads at a time.
+      max-parallel: 4
+      matrix:
+        country: ${{ fromJSON(needs.test.outputs.countries) }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -25,8 +55,36 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq osmium-tool
           python3 -m pip install -q -r requirements.txt
-      - run: python3 -m unittest -v
       - name: Build
+        run: |
+          python3 build_cells.py --part "${{ matrix.country }}.places.gz" \
+            --download "${{ matrix.country }}" --work-dir "$RUNNER_TEMP/osm"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: part-${{ matrix.country }}
+          path: ${{ matrix.country }}.places.gz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  merge:
+    needs: country
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python3 -m pip install -q -r requirements.txt
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: part-*
+          path: parts
+          merge-multiple: true
+      - name: Merge
         run: |
           mkdir -p out/osm
           # The last published index: a run that finds far fewer places
@@ -34,8 +92,17 @@ jobs:
           curl -fsS -o out/osm/index.json \
             "https://raw.githubusercontent.com/${{ github.repository }}/feeds/osm/index.json" \
             || rm -f out/osm/index.json
-          python3 build_cells.py --out out/osm --download --work-dir "$RUNNER_TEMP/osm"
+          python3 build_cells.py --out out/osm --merge parts/*.places.gz
+          tar -czf cells.tar.gz -C out osm
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cells
+          path: cells.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
       - name: Publish to the feeds branch
+        if: github.ref == 'refs/heads/main'
         run: |
           cd out
           cat > README.md <<'MD'
