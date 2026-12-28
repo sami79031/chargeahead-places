@@ -14,8 +14,9 @@ for each cell that has a place, and OUT_DIR/index.json listing them; see
 README.md for the contract. OUT_DIR is replaced only when every country was
 read and every file written: a failed run publishes nothing. Nor does a run
 that found no place, or fewer than 80% of the places last published (unless
---force: a deliberate drop). A merge also checks each country on its own, so
-a small one can't go missing behind the big ones.
+--force: a deliberate drop). A merge also checks each country on its own: one
+that is missing, empty or far smaller than last time is taken from its last
+good part (--last), and with none there the run publishes nothing.
 """
 import argparse
 import collections
@@ -91,6 +92,11 @@ GEOFABRIK = "https://download.geofabrik.de/{}/{}-latest.osm.pbf"
 # A run may publish no fewer places than this share of the last published count:
 # a file cut short or a tag renamed upstream reads fine but finds too little.
 KEEP_AT_LEAST = 0.8
+
+# Two places of the same kind and name this close are one, mapped twice (a
+# shop's building and its door, say).
+SAME_PLACE_METRES = 50
+METRES_PER_DEGREE = 111_195  # of latitude
 
 # How often a download is tried: with this many countries one is bound to fail
 # now and then, and one missing country publishes nothing.
@@ -189,10 +195,37 @@ def add(places, found):
         places[osm_id] = place if seen is None else min(seen, place, key=sort_key)
 
 
+def metres(a, b):
+    """How far apart two places are: a flat map is exact enough this close."""
+    lon = (a[2] - b[2]) * math.cos(math.radians((a[1] + b[1]) / 2))
+    return math.hypot(a[1] - b[1], lon) * METRES_PER_DEGREE
+
+
+def once(places):
+    """The places without those mapped twice: same kind, same name, within
+    SAME_PLACE_METRES. The one that says most (cuisine, names) stays. Places
+    with no name are all kept: two toilets side by side may well be two.
+    """
+    kept, near = [], collections.defaultdict(list)
+    row_height = SAME_PLACE_METRES / METRES_PER_DEGREE
+    for place in sorted(places, key=lambda p: (-len(p), -len(p[4]), sort_key(p))):
+        if place[3]:
+            name = " ".join(place[3].casefold().split())
+            row = math.floor(place[1] / row_height)
+            # Within reach is the same row of the map or one beside it.
+            if any(metres(place, other) <= SAME_PLACE_METRES
+                   for r in (row - 1, row, row + 1)
+                   for other in near.get((place[0], name, r), ())):
+                continue
+            near[place[0], name, row].append(place)
+        kept.append(place)
+    return kept
+
+
 def in_cells(places):
-    """The places by cell key, each cell's in a fixed order."""
+    """The places by cell key, each cell's in a fixed order, none twice."""
     cells = collections.defaultdict(list)
-    for place in places.values():
+    for place in once(places.values()):
         cells[cell_key(place[1], place[2])].append(place)
     for cell in cells.values():
         cell.sort(key=sort_key)
@@ -216,22 +249,75 @@ def write_part(path, country, found):
     """Writes one country's places, for merge(). Returns how many."""
     places = [[kind, osm_id, place] for (kind, osm_id), place in found]
     with gzip.open(path, "wt", encoding="utf-8") as part:
-        json.dump({"country": country, "places": places}, part,
+        json.dump({"country": country, "builtAt": now(), "places": places}, part,
                   ensure_ascii=False, separators=(",", ":"))
     return len(places)
 
 
-def merge(parts):
-    """The parts' places by cell key, and how many places each country's file had."""
-    places, countries = {}, {}
+def read_part(path):
+    with gzip.open(path, "rt", encoding="utf-8") as part:
+        return json.load(part)
+
+
+class Merged:
+    """What merge() made of the parts."""
+
+    def __init__(self):
+        self.places = {}     # by OpenStreetMap id
+        self.countries = {}  # country -> how many places its part had
+        self.built_at = {}   # country -> when its part was built
+        self.parts = {}      # country -> the part file taken
+        self.missed = {}     # country -> why its last good part was taken
+
+    def take(self, path, content):
+        country = content["country"]
+        self.countries[country] = len(content["places"])
+        self.built_at[country] = content["builtAt"]
+        self.parts[country] = path
+        add(self.places, (((kind, osm_id), place) for kind, osm_id, place in content["places"]))
+
+
+def merge(parts, expected, published=None, last=(), accept=()):
+    """One part for each of the `expected` countries, merged.
+
+    A country's new part is taken when it has places, and at least
+    KEEP_AT_LEAST of its count in `published` (the last index's `countries`)
+    unless the country is in `accept`: a deliberate drop. Otherwise its part
+    in `last` is: the one of the last release. Raises TooFewPlaces naming the
+    countries that have neither.
+    """
+    published = published or {}
+    merged, problems = Merged(), {}
+    seen = set()
     for path in parts:
-        with gzip.open(path, "rt", encoding="utf-8") as part:
-            content = json.load(part)
-        if content["country"] in countries:
-            raise ValueError(f"two parts for {content['country']}")
-        countries[content["country"]] = len(content["places"])
-        add(places, (((kind, osm_id), place) for kind, osm_id, place in content["places"]))
-    return in_cells(places), countries
+        content = read_part(path)
+        country, total = content["country"], len(content["places"])
+        if country in seen:
+            raise ValueError(f"two parts for {country}")
+        seen.add(country)
+        if country not in expected:
+            continue
+        before = published.get(country, 0)
+        if total == 0:
+            problems[country] = "no places"
+        elif total < before * KEEP_AT_LEAST and country not in accept:
+            problems[country] = f"{total} of {before} places"
+        else:
+            merged.take(path, content)
+    for country in expected:
+        if country not in seen:
+            problems[country] = "not built"
+    for path in last if problems else ():
+        content = read_part(path)
+        country = content["country"]
+        if country in problems and content["places"]:
+            merged.missed[country] = problems.pop(country)
+            merged.take(path, content)
+    if problems:
+        raise TooFewPlaces(
+            "no last good part for " + ", ".join(f"{c} ({why})" for c, why in sorted(problems.items()))
+            + ": nothing published (--accept-drop publishes a deliberate drop)")
+    return merged
 
 
 def count(cells):
@@ -267,24 +353,6 @@ def check_enough(cells, out_dir, force):
             "nothing published (--force publishes a deliberate drop)")
 
 
-def check_countries(countries, expected, out_dir, force):
-    """Raises TooFewPlaces for a country missing, empty, or below KEEP_AT_LEAST.
-
-    Each is held against its own count in the last index (none yet: no floor).
-    --force lets a drop through, never a country that is missing or empty.
-    """
-    missing = [c for c in expected if not countries.get(c)]
-    if missing:
-        raise TooFewPlaces(f"no places for {', '.join(missing)}: nothing published")
-    last = last_index(out_dir).get("countries") or {}
-    dropped = [f"{c} ({countries[c]} of {last[c]})" for c in expected
-               if countries[c] < last.get(c, 0) * KEEP_AT_LEAST]
-    if dropped and not force:
-        raise TooFewPlaces(
-            f"fewer than {KEEP_AT_LEAST:.0%} of the places last published for "
-            f"{', '.join(dropped)}: nothing published (--force publishes a deliberate drop)")
-
-
 def write_json(path, value):
     """Sorted keys, no spaces, UTF-8 as is: the same value is the same bytes."""
     path.write_text(json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
@@ -295,7 +363,7 @@ def now():
     return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def publish(cells, out_dir, built_at, countries=None):
+def publish(cells, out_dir, built_at, merged=None):
     """Writes the cells into a new folder beside `out_dir`, then puts it in its place."""
     out = pathlib.Path(out_dir)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -305,8 +373,9 @@ def publish(cells, out_dir, built_at, countries=None):
         for key, places in cells.items():
             write_json(new / f"{key}.json", {"key": key, "places": places})
         index = {"builtAt": built_at, "cells": sorted(cells), "places": count(cells)}
-        if countries:
-            index["countries"] = countries
+        if merged:
+            index["countries"] = merged.countries
+            index["countriesBuiltAt"] = merged.built_at
         write_json(new / "index.json", index)
     except BaseException:
         shutil.rmtree(new, ignore_errors=True)
@@ -322,6 +391,19 @@ def publish(cells, out_dir, built_at, countries=None):
         shutil.rmtree(new, ignore_errors=True)
         raise
     shutil.rmtree(old, ignore_errors=True)
+
+
+def keep_parts(merged, out_dir):
+    """Copies the parts taken into `out_dir`: the last good ones of the next run."""
+    out = pathlib.Path(out_dir)
+    out.mkdir(parents=True)
+    for country, path in merged.parts.items():
+        shutil.copyfile(path, out / f"{country}.places.gz")
+
+
+def warn(text):
+    """On the run's page too, when it is an Action."""
+    print(("::warning::" if os.environ.get("GITHUB_ACTIONS") else "warning: ") + text)
 
 
 def filter_expressions():
@@ -379,6 +461,11 @@ def summary(cells):
             f"cells: {len(cells)}")
 
 
+def listed(text):
+    """What a comma-separated option names."""
+    return [name.strip() for name in text.split(",") if name.strip()]
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--out", help="the folder the cells go in")
@@ -387,6 +474,12 @@ def main(argv=None):
                         help="the files given are parts, one for each of --countries")
     parser.add_argument("--countries", default=",".join(COUNTRIES),
                         help="the countries a merge must have (default: all published)")
+    parser.add_argument("--last", nargs="*", default=[], metavar="PART",
+                        help="the last release's parts, for a country with no good new one")
+    parser.add_argument("--accept-drop", default="", metavar="COUNTRIES",
+                        help="take these countries' new parts however few places they have "
+                             "(never none)")
+    parser.add_argument("--parts-out", help="a new folder for a copy of the parts taken")
     parser.add_argument("--list-countries", action="store_true",
                         help="print the countries published, as JSON")
     parser.add_argument("--download", nargs="?", const=",".join(COUNTRIES),
@@ -406,6 +499,8 @@ def main(argv=None):
         parser.error("give --out or --part")
     if args.merge and (args.part or args.download or not args.sources):
         parser.error("--merge takes part files and --out")
+    if not args.merge and (args.last or args.accept_drop or args.parts_out):
+        parser.error("--last, --accept-drop and --parts-out go with --merge")
     if not args.sources and not args.download:
         parser.error("give country files or --download")
     if args.sources and args.download:
@@ -413,18 +508,25 @@ def main(argv=None):
 
     started = time.monotonic()
     if args.merge:
-        cells, countries = merge(args.sources)
-        expected = [c.strip() for c in args.countries.split(",") if c.strip()]
-        check_countries(countries, expected, args.out, args.force)
-        check_enough(cells, args.out, args.force)
-        publish(cells, args.out, now(), countries)
+        expected, accept = listed(args.countries), listed(args.accept_drop)
+        if unknown := set(accept) - set(expected):
+            parser.error(f"--accept-drop: not a country of this merge: {', '.join(sorted(unknown))}")
+        merged = merge(args.sources, expected, last_index(args.out).get("countries"),
+                       args.last, expected if args.force else accept)
+        for country, why in sorted(merged.missed.items()):
+            warn(f"{country}: {why}; its last good build is used, of {merged.built_at[country]}")
+        cells = in_cells(merged.places)
+        check_enough(cells, args.out, args.force or bool(accept))
+        if args.parts_out:
+            keep_parts(merged, args.parts_out)
+        publish(cells, args.out, now(), merged)
         print(f"{summary(cells)} | {time.monotonic() - started:.0f} s", file=sys.stderr)
         return 0
     with tempfile.TemporaryDirectory() as temporary:
         work = args.work_dir or temporary
         os.makedirs(work, exist_ok=True)
         if args.download:
-            sources = [download(c.strip(), work) for c in args.download.split(",") if c.strip()]
+            sources = [download(c, work) for c in listed(args.download)]
         else:
             sources = args.sources
         if args.part:

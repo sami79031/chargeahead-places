@@ -18,7 +18,9 @@ Nodes and ways (relations are left out) with one of these tags:
 | `toilets` | `amenity` = toilets                                                        |
 
 A way's position is the middle of its nodes' bounding box. A place in two country
-files (they overlap at the borders) counts once.
+files (they overlap at the borders) counts once. So do two places of the same kind
+and name within 50 m of each other: one place mapped twice (its building and its
+door, say). The one that says most stays. Places with no name are all kept.
 
 ## The contract (the backend reads this: change both together)
 
@@ -48,8 +50,10 @@ files (they overlap at the borders) counts once.
 - **`OUT_DIR/index.json`:** `{"builtAt": "<UTC ISO time>", "cells": [sorted keys], "places": <total>}`.
   A cell not listed has no places: the backend asks for no file there. `places`
   counts every place in the cells, and a merged run adds `countries`
-  (`{"france": <places in its file>, …}`); the backend ignores both, the next run
-  reads them (below).
+  (`{"france": <places in its file>, …}`) and `countriesBuiltAt`
+  (`{"france": "<UTC ISO time>", …}`: older than `builtAt` by a month or more for one
+  taken from its last good build). The backend ignores them for now; the next run
+  reads the counts (below).
 - **All or nothing:** the job writes into a new folder beside `OUT_DIR` and puts it
   in `OUT_DIR`'s place only once every country was read and every file written. A
   failed run (a download, a broken file, a full disk) leaves the last cells as they
@@ -59,9 +63,14 @@ files (they overlap at the borders) counts once.
   the `places` in the last published `index.json`, stops with an error and leaves
   the last cells as they were. After a deliberate drop (a country taken out),
   `--force` publishes it anyway; it never publishes an empty run. An `index.json`
-  with no `places` count (none yet) sets no floor. A merged run also holds each
+  with no `places` count (none yet) sets no floor. A merged run holds each
   country to 80% of its own last count, so a small one can't go missing behind the
-  big ones, and publishes nothing when one is missing or empty (even with `--force`).
+  big ones.
+- **A country that fails doesn't stop the others:** in a merge, one that is missing,
+  empty or below 80% is taken from its last good build (`--last`), and the run warns
+  about it. With none there, the run names it and publishes nothing. A real drop is
+  accepted for the countries named by `--accept-drop` (the workflow's `accept_drop`);
+  an empty country never is.
 
 ## Running it
 
@@ -84,7 +93,13 @@ In parts, as the Action runs it: one file per country, then all merged.
 .venv/bin/python build_cells.py --out /path/to/cells --merge --countries belgium,france *.places.gz
 ```
 
-Without `--countries` a merge wants every one of `COUNTRIES`.
+Without `--countries` a merge wants every one of `COUNTRIES`. `--parts-out` keeps a
+copy of the parts taken, for the next run's `--last`:
+
+```bash
+.venv/bin/python build_cells.py --out /path/to/cells --merge --countries belgium,france \
+  --parts-out good --last last-good/*.places.gz -- *.places.gz
+```
 
 The default countries are `COUNTRIES` in `build_cells.py`. Downloads (and shrunk
 copies) go in a temporary folder, removed afterwards, unless `--work-dir` names one.
@@ -101,7 +116,7 @@ Tests (stdlib `unittest`, a tiny `.osm` file written by the test, no download):
 /path/to/.venv/bin/python -m unittest
 ```
 
-Never commit the output to `main`: the Action publishes it on the `feeds` branch.
+Never commit the output to `main`: the Action publishes it (below).
 
 ## Licence
 
@@ -115,16 +130,50 @@ credited "© OpenStreetMap contributors" wherever the places are shown.
 Actions › cells › Run workflow) for the countries in `COUNTRIES`, with
 osmium-tool installed: each country on its own runner, four at a time (Geofabrik is
 a free service), then one job merges them. A country that failed is built again on
-a new runner, five minutes after the others are done, in up to four more rounds; if
-one is still missing, the merge names it and publishes nothing. Only a run of every
+a new runner, five minutes after the others are done, in up to four more rounds; one
+still missing then comes from its last good build. Only a run of every
 country on `main` publishes; otherwise the merged cells are the run's `cells`
 artifact. To try the job on a few countries, give them as the workflow's `countries`
 (`monaco,malta`). It fetches the last published `index.json` first, so a run
-that finds too few places publishes nothing. The cells go on the `feeds` branch
+that finds too few places publishes nothing, nor does one that can't read it.
+
+The cells go to two places. First on the `feeds` branch,
 under `osm/`, one commit replaced each run so the repository doesn't grow:
 
 `https://raw.githubusercontent.com/sami79031/chargeahead-places/feeds/osm/<key>.json`
 
-The ChargeAhead backend reads them from there (`AMENITY_CELLS_URL`). To add a
+The ChargeAhead backend reads them from there (`AMENITY_CELLS_URL`). Then in the
+private bucket (next section), which it will read instead later. A problem with the
+bucket never stops the `feeds` branch: the run fails after it is published. To add a
 country, add its Geofabrik name to `COUNTRIES` (outside Europe and the US,
 `download_url` needs its folder too) and run the workflow.
+
+## The private bucket
+
+`release.py` publishes each run as a release of its own in the Google Cloud Storage
+bucket `chargeahead-places-prices`, under `places/`:
+
+```
+places/live.json                         {"release": "<id>", "kept": ["<id>", …], "movedAt": "…"}
+places/releases/<id>/cells/index.json    the same files as on the `feeds` branch
+places/releases/<id>/cells/<key>.json
+places/releases/<id>/parts/<country>.places.gz   the last good builds
+```
+
+A release never changes once it is live. The pointer, `live.json`, moves only when every
+file is there, so a reader sees the last list or the whole new one. The last 3
+releases are kept; older ones are deleted after a new one is live, never by age.
+
+The Action logs in without a stored key: Google Cloud accepts only this repository's
+`main` branch. The very first release needs the workflow's `first` ticked; after that
+it is refused.
+
+**To undo a bad list,** make an older release live again, with a Google login that may
+write to the bucket (`gcloud auth application-default login`):
+
+```bash
+.venv/bin/python release.py show chargeahead-places-prices/places      # the releases kept
+.venv/bin/python release.py restore chargeahead-places-prices/places <id>
+```
+
+That changes the bucket only, not the `feeds` branch.

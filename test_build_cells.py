@@ -1,4 +1,5 @@
 """Tests for build_cells.py. Run from tool/amenities/: python -m unittest"""
+import contextlib
 import io
 import json
 import os
@@ -391,6 +392,40 @@ class UsageTest(unittest.TestCase):
 
 
 
+class OnceTest(unittest.TestCase):
+    def once(self, *places):
+        return build_cells.once(places)
+
+    # 0.0004 degrees of latitude is 44 m, 0.0005 is 56 m.
+    A = ["food", 42.0, 23.0, "Happy", {}]
+
+    def test_the_same_kind_and_name_within_50_m_is_one_place(self):
+        near = ["food", 42.0004, 23.0, "happy ", {}]
+        self.assertEqual(len(self.once(self.A, near)), 1)
+        self.assertEqual(len(self.once(self.A, ["food", 42.0005, 23.0, "Happy", {}])), 2)
+
+    def test_the_distance_along_a_parallel_shrinks_to_the_north(self):
+        def pair(lat):
+            return [["food", lat, 25.0, "Kota", {}], ["food", lat, 25.0009, "Kota", {}]]
+        self.assertEqual(len(self.once(*pair(66.0))), 1)  # 41 m
+        self.assertEqual(len(self.once(*pair(42.0))), 2)  # 74 m
+
+    def test_another_kind_another_name_or_no_name_is_another_place(self):
+        others = [["coffee", 42.0, 23.0, "Happy", {}], ["food", 42.0, 23.0, "Sushi", {}],
+                  ["food", 42.0, 23.0, None, {}], ["food", 42.0001, 23.0, None, {}]]
+        self.assertEqual(len(self.once(self.A, *others)), 5)
+
+    def test_the_one_that_says_most_stays_whichever_comes_first(self):
+        more = ["food", 42.0001, 23.0, "Happy", {"en": "Happy Grill"}, "grill"]
+        for places in ((self.A, more), (more, self.A)):
+            self.assertEqual(self.once(*places), [more])
+
+    def test_two_either_side_of_a_cells_edge_are_one(self):
+        cells = build_cells.in_cells({1: ["shop", 42.5999, 23.1, "Billa", {}],
+                                      2: ["shop", 42.6001, 23.1, "Billa", {}]})
+        self.assertEqual(build_cells.count(cells), 1)
+
+
 class PartsTest(Files):
     def part(self, country, text):
         path = str(self.dir / f"{country}.places.gz.osm")  # .osm: an input file
@@ -405,31 +440,101 @@ class PartsTest(Files):
 
     def test_merged_parts_are_the_cells_of_one_run(self):
         whole = build_cells.build([self.file("a.osm", COUNTRY), self.file("b.osm", NEIGHBOUR)])
-        cells, countries = build_cells.merge([self.part("a", COUNTRY), self.part("b", NEIGHBOUR)])
-        self.assertEqual(cells, whole)
+        merged = build_cells.merge([self.part("a", COUNTRY), self.part("b", NEIGHBOUR)], ["a", "b"])
+        self.assertEqual(build_cells.in_cells(merged.places), whole)
         # Each file's own count: the café in both counts for each.
-        self.assertEqual(countries, {"a": 4, "b": 2})
+        self.assertEqual(merged.countries, {"a": 4, "b": 2})
+        self.assertEqual(merged.missed, {})
 
     def test_two_parts_of_one_country_are_refused(self):
         part = self.part("a", COUNTRY)
         with self.assertRaises(ValueError):
-            build_cells.merge([part, part])
+            build_cells.merge([part, part], ["a"])
 
-    def test_a_country_missing_or_empty_publishes_nothing_even_forced(self):
-        for countries in ({"a": 4}, {"a": 4, "b": 0}):
-            with self.assertRaisesRegex(build_cells.TooFewPlaces, "no places for b"):
-                build_cells.check_countries(countries, ["a", "b"], self.dir / "cells", True)
+    def numbered(self, country, total, built_at, folder="new"):
+        """A part of `total` cafés, a kilometre and more apart."""
+        path = self.dir / folder / f"{country}.places.gz"
+        path.parent.mkdir(exist_ok=True)
+        start = sum(map(ord, country))
+        with mock.patch("build_cells.now", return_value=built_at):
+            build_cells.write_part(path, country, [
+                (("n", start * 1000 + i), ["coffee", 40 + i * 0.02, start / 10, country, {}])
+                for i in range(total)])
+        return str(path)
 
-    def test_a_small_country_that_drops_is_caught_unless_forced(self):
-        out = self.index({"big": 1000, "small": 10})
-        now = {"big": 1000, "small": 7}
-        with self.assertRaisesRegex(build_cells.TooFewPlaces, r"small \(7 of 10\)"):
-            build_cells.check_countries(now, ["big", "small"], out, False)
-        build_cells.check_countries(now, ["big", "small"], out, True)
-        build_cells.check_countries({"big": 1000, "small": 8}, ["big", "small"], out, False)
+    def test_a_country_missing_empty_or_shrunk_comes_from_its_last_good_part(self):
+        new = [self.numbered("big", 10, "dec"), self.numbered("small", 7, "dec"),
+               self.numbered("none", 0, "dec")]
+        last = [self.numbered(c, 10, "nov", "last") for c in ("big", "small", "none", "gone")]
+        merged = build_cells.merge(new, ["big", "small", "none", "gone"],
+                                   {"big": 10, "small": 10, "none": 10, "gone": 10}, last)
+        self.assertEqual(merged.countries, {"big": 10, "small": 10, "none": 10, "gone": 10})
+        self.assertEqual(merged.built_at, {"big": "dec", "small": "nov", "none": "nov", "gone": "nov"})
+        self.assertEqual(merged.missed,
+                         {"small": "7 of 10 places", "none": "no places", "gone": "not built"})
+        # Nothing of the part that was turned down is in it.
+        self.assertEqual(len(merged.places), 40)
+        self.assertEqual(merged.parts["big"], new[0])
+        self.assertEqual(merged.parts["small"], last[1])
+
+    def test_exactly_80_percent_is_enough(self):
+        merged = build_cells.merge([self.numbered("a", 8, "dec")], ["a"], {"a": 10})
+        self.assertEqual(merged.countries, {"a": 8})
+
+    def test_a_country_with_no_last_good_part_publishes_nothing(self):
+        new = [self.numbered("big", 10, "dec"), self.numbered("small", 7, "dec")]
+        last = [self.numbered("empty", 0, "nov", "last")]
+        with self.assertRaises(build_cells.TooFewPlaces) as refused:
+            build_cells.merge(new, ["big", "small", "never", "empty"], {"big": 10, "small": 10}, last)
+        self.assertIn("empty (not built), never (not built), small (7 of 10 places)",
+                      str(refused.exception))
+
+    def test_a_drop_is_accepted_for_the_country_named_only_and_never_an_empty_one(self):
+        new = [self.numbered("a", 1, "dec"), self.numbered("b", 1, "dec")]
+        published = {"a": 10, "b": 10}
+        with self.assertRaisesRegex(build_cells.TooFewPlaces, r"for b \(1 of 10 places\)"):
+            build_cells.merge(new, ["a", "b"], published, accept=["a"])
+        self.assertEqual(build_cells.merge(new, ["a", "b"], published, accept=["a", "b"]).countries,
+                         {"a": 1, "b": 1})
+        with self.assertRaisesRegex(build_cells.TooFewPlaces, "no places"):
+            build_cells.merge([self.numbered("c", 0, "dec")], ["c"], {}, accept=["c"])
 
     def test_a_country_new_since_the_last_index_has_no_floor(self):
-        build_cells.check_countries({"a": 1, "new": 1}, ["a", "new"], self.index({"a": 1}), False)
+        merged = build_cells.merge([self.numbered("a", 1, "dec"), self.numbered("new", 1, "dec")],
+                                   ["a", "new"], {"a": 1})
+        self.assertEqual(merged.countries, {"a": 1, "new": 1})
+
+    def test_a_country_no_longer_wanted_is_left_out(self):
+        merged = build_cells.merge([self.numbered("a", 1, "dec"), self.numbered("old", 5, "dec")], ["a"])
+        self.assertEqual(merged.countries, {"a": 1})
+
+    def test_a_missed_country_from_the_command_line(self):
+        out, kept = self.index({"a": 10, "b": 10}, places=20), self.dir / "kept"
+        new = self.numbered("a", 10, "dec")
+        last = [self.numbered(c, 10, "nov", "last") for c in ("a", "b")]
+        printed = io.StringIO()
+        with contextlib.redirect_stdout(printed), mock.patch.dict(os.environ, GITHUB_ACTIONS="true"):
+            build_cells.main(["--out", str(out), "--merge", "--countries", "a,b",
+                              "--parts-out", str(kept), "--last", *last, "--", new])
+        self.assertIn("::warning::b: not built; its last good build is used, of nov",
+                      printed.getvalue())
+        index = json.loads((out / "index.json").read_text())
+        self.assertEqual(index["countriesBuiltAt"], {"a": "dec", "b": "nov"})
+        self.assertEqual(index["countries"], {"a": 10, "b": 10})
+        # The parts taken are the next run's last good ones.
+        self.assertEqual((kept / "a.places.gz").read_bytes(), pathlib.Path(new).read_bytes())
+        self.assertEqual((kept / "b.places.gz").read_bytes(), pathlib.Path(last[1]).read_bytes())
+
+    def test_a_deliberate_drop_from_the_command_line(self):
+        out = self.index({"a": 10}, places=10)
+        merge = ["--out", str(out), "--merge", "--countries", "a"]
+        new = self.numbered("a", 1, "dec")
+        with self.assertRaises(build_cells.TooFewPlaces):
+            build_cells.main([*merge, new])
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            build_cells.main([*merge, "--accept-drop", "aa", new])  # a typo accepts nothing
+        build_cells.main([*merge, "--accept-drop", "a", new])
+        self.assertEqual(json.loads((out / "index.json").read_text())["places"], 1)
 
     def test_part_and_merge_from_the_command_line(self):
         parts = []
@@ -444,6 +549,7 @@ class PartsTest(Files):
         index = json.loads((out / "index.json").read_text())
         self.assertEqual(index["countries"], {"a": 4, "b": 2})
         self.assertEqual(index["places"], 5)
+        self.assertEqual(sorted(index["countriesBuiltAt"]), ["a", "b"])
 
 
 class DownloadTest(Files):
