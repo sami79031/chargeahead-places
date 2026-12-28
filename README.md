@@ -144,7 +144,9 @@ under `osm/`, one commit replaced each run so the repository doesn't grow:
 
 The ChargeAhead backend reads them from there (`AMENITY_CELLS_URL`). Then in the
 private bucket (next section), which it will read instead later. A problem with the
-bucket never stops the `feeds` branch: the run fails after it is published. To add a
+bucket never stops the `feeds` branch. After both, the run's last job compares them
+file by file (`release.py sync`), publishes to the bucket again when they differ, and
+fails when they still do. To add a
 country, add its Geofabrik name to `COUNTRIES` (outside Europe and the US,
 `download_url` needs its folder too) and run the workflow.
 

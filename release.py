@@ -2,6 +2,7 @@
 """Numbered releases of a published list in the private bucket.
 
     python release.py publish BUCKET/LIST FOLDER --keep 3 [--first]
+    python release.py sync BUCKET/LIST FOLDER --keep 3
     python release.py fetch BUCKET/LIST SUBFOLDER DESTINATION
     python release.py restore BUCKET/LIST RELEASE
     python release.py show BUCKET/LIST
@@ -16,6 +17,10 @@ a reader sees the old list or the whole new one, never half of one. Then it
 deletes every release but the newest --keep and the one that was live before.
 Nothing is deleted by age: a job that stops leaves the live list alone.
 
+`sync` runs after every publish, on what GitHub has: it compares the live release
+with FOLDER, file by file. When they differ (an upload that failed), it publishes
+FOLDER and compares again, and fails when they still aren't the same.
+
 The pointer must be readable first. A list with no pointer yet takes --first,
 so a wrong name, or a pointer lost, is never taken for a new list.
 
@@ -23,14 +28,17 @@ chargeahead-places and chargeahead-prices each have a copy of this file and
 its tests: change both together.
 """
 import argparse
+import base64
 import concurrent.futures
 import datetime
+import hashlib
 import json
 import os
 import pathlib
 import shutil
 import sys
 import tempfile
+import time
 
 from google.api_core import exceptions
 from google.cloud import storage
@@ -42,6 +50,10 @@ PROJECT = "chargeahead-512412"
 # Uploads at a time: the client keeps 10 connections open.
 WORKERS = 10
 
+# How often `sync` tries, and the wait between two tries, in seconds.
+SYNC_TRIES = 3
+SYNC_WAIT = 60
+
 
 class Refused(Exception):
     """Nothing was published, and why."""
@@ -52,6 +64,11 @@ def new_release():
     now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     run = os.environ.get("GITHUB_RUN_ID")
     return f"{now}-{run}-{os.environ.get('GITHUB_RUN_ATTEMPT', '1')}" if run else now
+
+
+def md5(path):
+    """A file's checksum, as Cloud Storage gives it."""
+    return base64.b64encode(hashlib.md5(path.read_bytes()).digest()).decode()
 
 
 class ReleasedList:
@@ -133,6 +150,43 @@ class ReleasedList:
                   + f"{self.name}: {release} is live, but not every old release was deleted: {problem}")
         return len(files)
 
+    def differences(self, folder):
+        """The files that aren't the same in `folder` and in the live release."""
+        live, _ = self.pointer()
+        if live is None:
+            raise Refused(f"{self.name} has no live release")
+        root = pathlib.Path(folder)
+        here = {p.relative_to(root).as_posix(): md5(p) for p in root.rglob("*") if p.is_file()}
+        if not here:
+            raise Refused(f"{folder} is empty")
+        prefix = self.folder(live["release"])
+        there = {b.name[len(prefix):]: b.md5_hash for b in self.bucket.list_blobs(prefix=prefix)}
+        return sorted(name for name in here.keys() | there.keys()
+                      if here.get(name) != there.get(name))
+
+    def sync(self, folder, keep, wait=time.sleep):
+        """Makes the live release exactly `folder`; returns whether it had to publish."""
+        published = False
+        for attempt in range(1, SYNC_TRIES + 1):
+            try:
+                differ = self.differences(folder)
+                if not differ:
+                    return published
+                print(f"{self.name}: {len(differ)} files differ from GitHub's, "
+                      f"such as {', '.join(differ[:5])}: publishing again")
+                self.publish(folder, new_release(), keep)
+                published = True
+                differ = self.differences(folder)
+                if not differ:
+                    return published
+                problem = f"{len(differ)} files still differ"
+            except Exception as error:
+                problem = f"{type(error).__name__}: {error}"
+            print(f"{self.name}: try {attempt} of {SYNC_TRIES} failed: {problem}")
+            if attempt < SYNC_TRIES:
+                wait(SYNC_WAIT)
+        raise Refused(f"{self.name} is NOT the same as GitHub's: {problem}")
+
     def prune(self, kept):
         """Deletes every release not in `kept`, leftovers of a failed upload too."""
         folders = tuple(self.folder(release) for release in kept)
@@ -192,6 +246,10 @@ def main(argv=None, client=lambda: storage.Client(project=PROJECT)):
     publish.add_argument("folder")
     publish.add_argument("--keep", type=int, required=True, help="releases kept, the new one included")
     publish.add_argument("--first", action="store_true", help="the list's very first release")
+    sync = commands.add_parser("sync")
+    sync.add_argument("list")
+    sync.add_argument("folder", help="what GitHub has")
+    sync.add_argument("--keep", type=int, required=True, help="as for publish")
     fetch = commands.add_parser("fetch")
     fetch.add_argument("list")
     fetch.add_argument("subfolder")
@@ -211,6 +269,9 @@ def main(argv=None, client=lambda: storage.Client(project=PROJECT)):
         release = new_release()
         total = released.publish(args.folder, release, args.keep, args.first)
         print(f"{released.name}: {release} is live, {total} files")
+    elif args.command == "sync":
+        again = released.sync(args.folder, args.keep)
+        print(f"{released.name}: the same as GitHub's" + (", after publishing again" if again else ""))
     elif args.command == "fetch":
         print(f"{released.name}: {released.fetch(args.subfolder, args.destination)} files fetched")
     elif args.command == "restore":
