@@ -71,7 +71,7 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt   # outside t
 # Files already downloaded:
 .venv/bin/python build_cells.py --out /path/to/cells bulgaria-latest.osm.pbf romania-latest.osm.pbf
 
-# Or download from Geofabrik (europe/<name>-latest.osm.pbf; Turkey is under europe):
+# Or download from Geofabrik (europe/<name>-latest.osm.pbf, the US regions under north-america/):
 .venv/bin/python build_cells.py --out /path/to/cells --download                  # every country: many hours
 .venv/bin/python build_cells.py --out /path/to/cells --download bulgaria --work-dir /tmp/osm
 ```
@@ -126,4 +126,5 @@ under `osm/`, one commit replaced each run so the repository doesn't grow:
 `https://raw.githubusercontent.com/sami79031/chargeahead-places/feeds/osm/<key>.json`
 
 The ChargeAhead backend reads them from there (`AMENITY_CELLS_URL`). To add a
-country, add its Geofabrik name to `COUNTRIES` and run the workflow.
+country, add its Geofabrik name to `COUNTRIES` (outside Europe and the US,
+`download_url` needs its folder too) and run the workflow.
