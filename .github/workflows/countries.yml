@@ -3,7 +3,7 @@ name: countries
 # One round of cells.yml: the places of each country that has no
 # `part-<country>` artifact in this run yet, each on its own runner. One that
 # fails doesn't fail the round: the next one builds it again, and the merge
-# fails if one is still missing.
+# takes the last good build of one still missing.
 on:
   workflow_call:
     inputs:

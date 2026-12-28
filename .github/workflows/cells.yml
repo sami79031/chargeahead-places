@@ -2,15 +2,17 @@ name: cells
 
 # Monthly: builds the places near chargers (food, coffee, shops, hotels,
 # toilets) from Geofabrik's OpenStreetMap extracts into per-area files and
-# publishes them on the `feeds` branch, one commit, replaced each run so the
-# repository doesn't grow. The ChargeAhead backend reads them from there.
+# publishes them twice: on the `feeds` branch, one commit, replaced each run so
+# the repository doesn't grow, which the ChargeAhead backend reads; and as a
+# release in the private bucket (release.py), which it will read instead.
 #
 # Each country is built on its own runner (countries.yml), then all are merged.
 # A country that failed is built again on a new runner, in up to four more
 # rounds: about one runner in five can't connect to Geofabrik at all, whatever
-# it tries (6 of the first 29, 2026-12-27). Only a run of
-# every country on main publishes; otherwise the merged cells are only an
-# artifact.
+# it tries (6 of the first 29, 2026-12-27). One still missing, or far smaller
+# than last time, comes from its last good build, kept in the bucket's live
+# release. Only a run of every country on main publishes; otherwise the merged
+# cells are only an artifact.
 on:
   schedule:
     - cron: "41 2 3 * *"
@@ -19,6 +21,13 @@ on:
       countries:
         description: Only these, comma-separated, to try the job (never published)
         default: ""
+      accept_drop:
+        description: Publish these, comma-separated, however far they shrank (a real drop)
+        default: ""
+      first:
+        description: The bucket has no release yet, start its list
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -43,12 +52,17 @@ jobs:
       - id: list
         env:
           ONLY: ${{ inputs.countries }}
+          ACCEPT: ${{ inputs.accept_drop }}
         run: |
           if [ -n "$ONLY" ]; then
             countries=$(jq -cn --arg only "$ONLY" '$only | split(",") | map(select(. != ""))')
           else
             countries=$(python3 build_cells.py --list-countries)
           fi
+          # A country misspelled is said now, not after every one is built.
+          unknown=$(jq -rn --arg accept "$ACCEPT" --argjson countries "$countries" \
+            '$accept | split(",") | map(gsub("^ +| +$"; "") | select(. != "")) - $countries | join(", ")')
+          if [ -n "$unknown" ]; then echo "::error::accept_drop: no such country: $unknown"; exit 1; fi
           echo "countries=$countries" >> "$GITHUB_OUTPUT"
 
   # Each round builds only the countries with no part yet: none left, nothing.
@@ -90,14 +104,19 @@ jobs:
       countries: ${{ needs.test.outputs.countries }}
       again: true
 
-  # Says which countries are missing, and publishes nothing, when some still are.
+  # Says which countries are missing, and publishes nothing, when some still are
+  # and have no last good build either.
   merge:
     needs: [test, fifth]
     if: ${{ !cancelled() && needs.test.result == 'success' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     permissions:
       contents: write
+      id-token: write  # the login to Google Cloud, with no key stored
+    env:
+      LIST: chargeahead-places-prices/places
+      LIVE: ${{ github.ref == 'refs/heads/main' && !inputs.countries }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -109,20 +128,38 @@ jobs:
           pattern: part-*
           path: parts
           merge-multiple: true
+      # The bucket never stops the `feeds` branch, which the backend reads:
+      # without it there is only no last good build, and the last step fails.
+      - name: Log in to Google Cloud
+        if: env.LIVE == 'true'
+        continue-on-error: true
+        uses: google-github-actions/auth@v3
+        with:
+          project_id: chargeahead-512412
+          workload_identity_provider: projects/946814460494/locations/global/workloadIdentityPools/github/providers/github-actions
+          service_account: places-prices-publisher@chargeahead-512412.iam.gserviceaccount.com
+      - name: Last good builds
+        if: env.LIVE == 'true'
+        continue-on-error: true
+        run: python3 release.py fetch "$LIST" parts last
       - name: Merge
         env:
           COUNTRIES: ${{ join(fromJSON(needs.test.outputs.countries), ',') }}
           ONLY: ${{ inputs.countries }}
+          ACCEPT: ${{ inputs.accept_drop }}
         run: |
           mkdir -p out/osm
-          # The last published index: a run that finds far fewer places
-          # than it counted publishes nothing.
-          curl -fsS -o out/osm/index.json \
-            "https://raw.githubusercontent.com/${{ github.repository }}/feeds/osm/index.json" \
-            || rm -f out/osm/index.json
-          # A few countries on trial are always fewer: nothing to compare with.
-          if [ -n "$ONLY" ]; then rm -f out/osm/index.json; fi
-          python3 build_cells.py --out out/osm --merge --countries "$COUNTRIES" parts/*.places.gz
+          # The last published index: a run that finds far fewer places than it
+          # counted publishes nothing. Nor does one that can't read it. A few
+          # countries on trial are always fewer: nothing to compare with.
+          if [ -z "$ONLY" ]; then
+            curl -fsS --retry 5 --retry-all-errors -o out/osm/index.json \
+              "https://raw.githubusercontent.com/${{ github.repository }}/feeds/osm/index.json"
+          fi
+          shopt -s nullglob
+          python3 build_cells.py --out out/osm --merge --countries "$COUNTRIES" \
+            --accept-drop "$ACCEPT" --parts-out release/parts \
+            --last last/*.places.gz -- parts/*.places.gz
           tar -czf cells.tar.gz -C out osm
       - uses: actions/upload-artifact@v4
         with:
@@ -132,7 +169,7 @@ jobs:
           compression-level: 0
           retention-days: 14
       - name: Publish to the feeds branch
-        if: github.ref == 'refs/heads/main' && !inputs.countries
+        if: env.LIVE == 'true'
         run: |
           cd out
           cat > README.md <<'MD'
@@ -148,3 +185,10 @@ jobs:
           git -c user.name="chargeahead-places" -c user.email="actions@users.noreply.github.com" \
             commit -qm "Places $(date -u +%Y-%m-%d)"
           git push -qf "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" feeds
+      - name: Publish to the bucket
+        if: env.LIVE == 'true'
+        env:
+          FIRST: ${{ inputs.first && '--first' || '' }}
+        run: |
+          mv out/osm release/cells
+          python3 release.py publish "$LIST" release --keep 3 $FIRST
