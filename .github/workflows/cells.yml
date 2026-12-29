@@ -129,10 +129,11 @@ jobs:
           path: parts
           merge-multiple: true
       # The bucket never stops the `feeds` branch, which the backend reads:
-      # without it there is only no last good build, and the last step fails.
+      # without it there is only no last good build, and `sync` fails.
       - name: Log in to Google Cloud
         if: env.LIVE == 'true'
         continue-on-error: true
+        timeout-minutes: 5
         uses: google-github-actions/auth@v3
         with:
           project_id: chargeahead-512412
@@ -187,8 +188,59 @@ jobs:
           git push -qf "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" feeds
       - name: Publish to the bucket
         if: env.LIVE == 'true'
+        timeout-minutes: 30
+        continue-on-error: true  # `sync` below publishes again
         env:
           FIRST: ${{ inputs.first && '--first' || '' }}
         run: |
           mv out/osm release/cells
           python3 release.py publish "$LIST" release --keep 3 $FIRST
+      # For `sync`: the bucket's release has them beside the cells.
+      - name: Keep the good builds
+        if: env.LIVE == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: good-builds
+          path: release/parts
+          if-no-files-found: error
+          overwrite: true
+          compression-level: 0
+          retention-days: 14
+
+  # What GitHub has now and the bucket's live release must be the same files:
+  # when they aren't, publishes again, and the run fails when that doesn't help.
+  # On a runner of its own, so what stopped the job above doesn't stop this one.
+  sync:
+    needs: merge
+    if: ${{ !cancelled() && needs.merge.result == 'success' && github.ref == 'refs/heads/main' && !inputs.countries }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python3 -m pip install -q -r requirements.txt
+      - name: What GitHub has
+        uses: actions/checkout@v4
+        with:
+          ref: feeds
+          path: github
+      - run: mkdir release && mv github/osm release/cells
+      - uses: actions/download-artifact@v4
+        with:
+          name: good-builds
+          path: release/parts
+      - name: Log in to Google Cloud
+        uses: google-github-actions/auth@v3
+        with:
+          project_id: chargeahead-512412
+          workload_identity_provider: projects/946814460494/locations/global/workloadIdentityPools/github/providers/github-actions
+          service_account: places-prices-publisher@chargeahead-512412.iam.gserviceaccount.com
+      - name: Same in the bucket as on GitHub
+        run: python3 release.py sync chargeahead-places-prices/places release --keep 3

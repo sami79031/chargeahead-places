@@ -1,5 +1,7 @@
 """Tests for release.py, against a bucket held in memory."""
+import base64
 import contextlib
+import hashlib
 import io
 import json
 import pathlib
@@ -20,6 +22,10 @@ class Blob:
     @property
     def size(self):
         return len(self.bucket.objects[self.name][0])
+
+    @property
+    def md5_hash(self):
+        return base64.b64encode(hashlib.md5(self.bucket.objects[self.name][0]).digest()).decode()
 
     @property
     def generation(self):
@@ -228,6 +234,64 @@ class ReleaseTest(unittest.TestCase):
         with self.assertRaises(OSError):
             self.list.fetch("cells", self.dir / "last")
         self.assertEqual([p.name for p in self.dir.iterdir()], ["r1"])
+
+    def sync(self, folder, keep=3):
+        """(whether it published again, the waits between tries, what it said)"""
+        waits, printed = [], io.StringIO()
+        names = mock.patch.object(release, "new_release", side_effect=("s1", "s2", "s3"))
+        with contextlib.redirect_stdout(printed), names:
+            again = self.list.sync(folder, keep, wait=waits.append)
+        return again, waits, printed.getvalue()
+
+    def test_sync_of_the_same_files_publishes_nothing(self):
+        self.publish("r1", first=True)
+        writes = self.bucket.writes
+        self.assertEqual(self.sync(self.folder("r1")), (False, [], ""))
+        self.assertEqual(self.bucket.writes, writes)
+
+    def test_sync_publishes_again_what_an_upload_left_behind(self):
+        self.publish("r1", first=True)
+        github = self.folder("r2")
+        (github / "cells" / "2_2.json").write_text("new")
+        again, waits, said = self.sync(github)
+        self.assertEqual((again, waits), (True, []))
+        self.assertIn("3 files differ from GitHub's, such as cells/1_1.json, cells/2_2.json", said)
+        self.assertEqual(self.list.differences(github), [])
+        self.assertIn("r1", self.live()["kept"])
+
+    def test_a_file_only_in_the_bucket_or_only_changed_is_a_difference(self):
+        self.publish("r1", first=True)
+        github = self.folder("r1")
+        (github / "index.json").write_text("R1")  # the same size
+        (github / "cells" / "1_1.json").unlink()
+        self.assertEqual(self.list.differences(github), ["cells/1_1.json", "index.json"])
+
+    def test_sync_tries_again_after_a_failure(self):
+        self.publish("r1", first=True)
+        real, calls = self.list.differences, []
+
+        def flaky(folder):
+            calls.append(1)
+            if len(calls) == 1:
+                raise exceptions.ServiceUnavailable("later")
+            return real(folder)
+        with mock.patch.object(self.list, "differences", flaky):
+            again, waits, _ = self.sync(self.folder("r2"))
+        self.assertEqual((again, waits), (True, [release.SYNC_WAIT]))
+
+    def test_sync_that_never_gets_there_fails_and_leaves_the_live_list(self):
+        self.publish("r1", first=True)
+        self.fails_after = 1
+        with self.assertRaisesRegex(release.Refused, "NOT the same as GitHub's: OSError"):
+            self.sync(self.folder("r2"))
+        self.assertEqual(self.live()["release"], "r1")
+
+    def test_sync_with_nothing_from_github_publishes_nothing(self):
+        self.publish("r1", first=True)
+        (self.dir / "empty").mkdir()
+        with self.assertRaisesRegex(release.Refused, "is empty"):
+            self.sync(self.dir / "empty")
+        self.assertEqual(self.live()["release"], "r1")
 
 
 if __name__ == "__main__":
