@@ -153,9 +153,16 @@ jobs:
           # The last published index: a run that finds far fewer places than it
           # counted publishes nothing. Nor does one that can't read it. A few
           # countries on trial are always fewer: nothing to compare with.
+          # Read with git, as the checkout's token allows, so it still works
+          # once the repository is private (ADR 0002, step 8); a public raw
+          # URL would then be refused.
           if [ -z "$ONLY" ]; then
-            curl -fsS --retry 5 --retry-all-errors -o out/osm/index.json \
-              "https://raw.githubusercontent.com/${{ github.repository }}/feeds/osm/index.json"
+            for try in 1 2 3 4 5; do
+              git fetch -q --depth 1 origin feeds && break
+              [ "$try" = 5 ] && exit 1
+              sleep 10
+            done
+            git show FETCH_HEAD:osm/index.json > out/osm/index.json
           fi
           shopt -s nullglob
           python3 build_cells.py --out out/osm --merge --countries "$COUNTRIES" \
